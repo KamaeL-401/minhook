@@ -27,7 +27,6 @@
  */
 
 #include <windows.h>
-#include <tlhelp32.h>
 #include <limits.h>
 
 #include "../include/MinHook.h"
@@ -260,47 +259,60 @@ static void ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 }
 
 //-------------------------------------------------------------------------
+// S8: 자기 프로세스 스레드만 NtGetNextThread 로 훑는다. 원래의 CreateToolhelp32Snapshot 은
+// 컴퓨터 전체 스레드를 훑어 훅을 하나 켤 때마다 수 밀리초가 들었다(12-14 ETW 측정).
+typedef LONG (NTAPI *NT_GET_NEXT_THREAD)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+
+static BOOL AddThread(PFROZEN_THREADS pThreads, DWORD threadId)
+{
+    if (pThreads->pItems == NULL)
+    {
+        pThreads->capacity = INITIAL_THREAD_CAPACITY;
+        pThreads->pItems
+            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
+        if (pThreads->pItems == NULL)
+            return FALSE;
+    }
+    else if (pThreads->size >= pThreads->capacity)
+    {
+        LPDWORD p = (LPDWORD)HeapReAlloc(
+            g_hHeap, 0, pThreads->pItems, (pThreads->capacity * 2) * sizeof(DWORD));
+        if (p == NULL)
+            return FALSE;
+
+        pThreads->capacity *= 2;
+        pThreads->pItems = p;
+    }
+    pThreads->pItems[pThreads->size++] = threadId;
+    return TRUE;
+}
+
 static VOID EnumerateThreads(PFROZEN_THREADS pThreads)
 {
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (hSnapshot != INVALID_HANDLE_VALUE)
+    static NT_GET_NEXT_THREAD nextThread = NULL;
+    HANDLE hCursor = NULL;
+    DWORD selfId = GetCurrentThreadId();
+
+    if (nextThread == NULL)
+        nextThread = (NT_GET_NEXT_THREAD)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread");
+    if (nextThread == NULL)
+        return;
+
+    for (;;)
     {
-        THREADENTRY32 te;
-        te.dwSize = sizeof(THREADENTRY32);
-        if (Thread32First(hSnapshot, &te))
-        {
-            do
-            {
-                if (te.dwSize >= (FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD))
-                    && te.th32OwnerProcessID == GetCurrentProcessId()
-                    && te.th32ThreadID != GetCurrentThreadId())
-                {
-                    if (pThreads->pItems == NULL)
-                    {
-                        pThreads->capacity = INITIAL_THREAD_CAPACITY;
-                        pThreads->pItems
-                            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
-                        if (pThreads->pItems == NULL)
-                            break;
-                    }
-                    else if (pThreads->size >= pThreads->capacity)
-                    {
-                        LPDWORD p = (LPDWORD)HeapReAlloc(
-                            g_hHeap, 0, pThreads->pItems, (pThreads->capacity * 2) * sizeof(DWORD));
-                        if (p == NULL)
-                            break;
-
-                        pThreads->capacity *= 2;
-                        pThreads->pItems = p;
-                    }
-                    pThreads->pItems[pThreads->size++] = te.th32ThreadID;
-                }
-
-                te.dwSize = sizeof(THREADENTRY32);
-            } while (Thread32Next(hSnapshot, &te));
-        }
-        CloseHandle(hSnapshot);
+        HANDLE hNext = NULL;
+        LONG status = nextThread(GetCurrentProcess(), hCursor, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &hNext);
+        if (hCursor != NULL)
+            CloseHandle(hCursor);
+        hCursor = NULL;
+        if (status < 0)
+            break;
+        hCursor = hNext;
+        if (GetThreadId(hNext) != selfId && !AddThread(pThreads, GetThreadId(hNext)))
+            break;
     }
+    if (hCursor != NULL)
+        CloseHandle(hCursor);
 }
 
 //-------------------------------------------------------------------------
